@@ -25,8 +25,11 @@ OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 MODEL = os.environ.get("OLLAMA_MODEL", "qwc-3b-8k")  # abliterated qwen-coder
 
 SYSTEM = (
-    "Du er en autonom kode-agent på en Linux-maskin. Bruk verktøyene dine til å "
-    "lese filer og kjøre kommandoer. Svar kort på norsk når oppgaven er løst."
+    "Du er en autonom kode-agent på en Linux-maskin. Verktøy: read_file, "
+    "write_file (opprett/overskriv), edit_file (eksakt søk-og-erstatt), "
+    "list_dir og run_bash. Les alltid en fil før du redigerer den. Bruk "
+    "edit_file for små endringer og write_file for nye/hele filer. Svar kort "
+    "på norsk når oppgaven er løst."
 )
 
 # ── 1. Verktøy-implementasjoner (kjører i denne prosessen) ──────────────
@@ -37,6 +40,47 @@ def read_file(path: str) -> str:
             return f.read()[:8000]
     except OSError as e:
         return f"FEIL: {e}"
+
+
+def write_file(path: str, content: str) -> str:
+    """Opprett eller overskriv en fil med nytt innhold."""
+    p = os.path.expanduser(path)
+    try:
+        parent = os.path.dirname(p)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(content)
+        return f"OK: skrev {len(content)} tegn til {path}"
+    except OSError as e:
+        return f"FEIL: {e}"
+
+
+def edit_file(path: str, old: str, new: str) -> str:
+    """Bytt ut EN forekomst av `old` med `new` (eksakt tekst-match).
+
+    Krever at `old` finnes nøyaktig én gang — ellers feil, så ingen
+    utilsiktede endringer (samme semantikk som Edit-verktøyet).
+    """
+    p = os.path.expanduser(path)
+    try:
+        with open(p, encoding="utf-8") as f:
+            text = f.read()
+    except OSError as e:
+        return f"FEIL: {e}"
+
+    count = text.count(old)
+    if count == 0:
+        return f"FEIL: fant ikke teksten i {path} (sjekk eksakt match/innrykk)"
+    if count > 1:
+        return f"FEIL: teksten finnes {count} ganger i {path} — gjør `old` unik"
+
+    try:
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text.replace(old, new, 1))
+    except OSError as e:
+        return f"FEIL: {e}"
+    return f"OK: erstattet 1 forekomst i {path}"
 
 
 def run_bash(command: str) -> str:
@@ -57,7 +101,10 @@ def list_dir(path: str = ".") -> str:
         return f"FEIL: {e}"
 
 
-TOOLS_IMPL = {"read_file": read_file, "run_bash": run_bash, "list_dir": list_dir}
+TOOLS_IMPL = {
+    "read_file": read_file, "write_file": write_file, "edit_file": edit_file,
+    "run_bash": run_bash, "list_dir": list_dir,
+}
 
 # ── 2. Verktøy-skjema modellen får se (OpenAI/Ollama function-format) ───
 
@@ -66,6 +113,19 @@ TOOLS = [
         "name": "read_file", "description": "Les innholdet i en fil",
         "parameters": {"type": "object", "properties": {
             "path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {
+        "name": "write_file", "description": "Opprett eller overskriv en fil med nytt innhold",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"}}, "required": ["path", "content"]}}},
+    {"type": "function", "function": {
+        "name": "edit_file",
+        "description": "Bytt ut EN eksakt forekomst av 'old' med 'new' i en fil",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "old": {"type": "string", "description": "eksakt tekst som skal erstattes (må være unik)"},
+            "new": {"type": "string", "description": "ny tekst"}},
+            "required": ["path", "old", "new"]}}},
     {"type": "function", "function": {
         "name": "run_bash", "description": "Kjør en shell-kommando og få utdata",
         "parameters": {"type": "object", "properties": {
