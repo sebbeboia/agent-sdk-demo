@@ -27,9 +27,10 @@ MODEL = os.environ.get("OLLAMA_MODEL", "qwc-3b-8k")  # abliterated qwen-coder
 SYSTEM = (
     "Du er en autonom kode-agent på en Linux-maskin. Verktøy: read_file, "
     "write_file (opprett/overskriv), edit_file (eksakt søk-og-erstatt), "
-    "list_dir og run_bash. Les alltid en fil før du redigerer den. Bruk "
-    "edit_file for små endringer og write_file for nye/hele filer. Svar kort "
-    "på norsk når oppgaven er løst."
+    "apply_patch (unified diff), list_dir og run_bash. Les alltid en fil før "
+    "du redigerer den. Bruk edit_file for én liten endring, apply_patch for "
+    "flere/større endringer i samme fil, og write_file for nye/hele filer. "
+    "Svar kort på norsk når oppgaven er løst."
 )
 
 # ── 1. Verktøy-implementasjoner (kjører i denne prosessen) ──────────────
@@ -83,6 +84,94 @@ def edit_file(path: str, old: str, new: str) -> str:
     return f"OK: erstattet 1 forekomst i {path}"
 
 
+def _parse_hunks(patch: str) -> list[tuple[list[str], list[str]]]:
+    """Del en unified diff i (old_block, new_block)-par, ett per @@-hunk.
+
+    old_block = kontekst + fjernede linjer ('-'/' '),
+    new_block = kontekst + tillagte linjer ('+'/' ').
+    ---/+++/diff-headere ignoreres; linjenumre i @@ brukes ikke (vi matcher
+    på innhold i stedet, som tåler feil offset fra små modeller).
+    """
+    hunks: list[tuple[list[str], list[str]]] = []
+    old_block: list[str] = []
+    new_block: list[str] = []
+    in_hunk = False
+
+    for line in patch.splitlines(keepends=True):
+        if line.rstrip("\n").startswith("@@"):
+            if in_hunk:
+                hunks.append((old_block, new_block))
+            old_block, new_block, in_hunk = [], [], True
+            continue
+        if not in_hunk:
+            continue  # hopp over header-linjer før første hunk
+        tag = line[:1]
+        if tag == "+":
+            new_block.append(line[1:])
+        elif tag == "-":
+            old_block.append(line[1:])
+        elif tag == " ":
+            old_block.append(line[1:])
+            new_block.append(line[1:])
+        elif tag == "\\":
+            continue  # "\ No newline at end of file"
+        else:
+            old_block.append(line)  # blank kontekstlinje uten prefiks
+            new_block.append(line)
+
+    if in_hunk:
+        hunks.append((old_block, new_block))
+    return hunks
+
+
+def _find_block(lines: list[str], block: list[str], start: int = 0) -> int | None:
+    """Finn `block` som en sammenhengende sekvens i `lines` fra og med `start`."""
+    if not block:
+        return start  # ren innsetting uten kontekst → sett inn ved cursor
+    n = len(block)
+    for i in range(start, len(lines) - n + 1):
+        if lines[i:i + n] == block:
+            return i
+    return None
+
+
+def apply_patch(path: str, patch: str) -> str:
+    """Bruk en unified diff (git-stil, med @@-hunks) på en fil.
+
+    Alt-eller-ingenting: hvis en hunk ikke matcher, skrives ingenting.
+    """
+    p = os.path.expanduser(path)
+    try:
+        with open(p, encoding="utf-8") as f:
+            lines = f.read().splitlines(keepends=True)
+    except OSError as e:
+        return f"FEIL: {e}"
+
+    hunks = _parse_hunks(patch)
+    if not hunks:
+        return "FEIL: fant ingen @@-hunks i patchen"
+
+    cursor = 0
+    applied = 0
+    for i, (old_block, new_block) in enumerate(hunks, 1):
+        idx = _find_block(lines, old_block, start=cursor)
+        if idx is None:  # prøv fra start i tilfelle rekkefølge/offset
+            idx = _find_block(lines, old_block, start=0)
+        if idx is None:
+            return (f"FEIL: hunk #{i} passet ikke — fant ikke kontekst/gamle "
+                    "linjer i fila (ingen endring gjort)")
+        lines[idx:idx + len(old_block)] = new_block
+        cursor = idx + len(new_block)
+        applied += 1
+
+    try:
+        with open(p, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+    except OSError as e:
+        return f"FEIL: {e}"
+    return f"OK: brukte {applied} hunk(er) på {path}"
+
+
 def run_bash(command: str) -> str:
     # Uovervåket, med vilje (dette er den "unrestricted" lokale varianten).
     print(f"    \033[33m$ {command}\033[0m")
@@ -103,7 +192,7 @@ def list_dir(path: str = ".") -> str:
 
 TOOLS_IMPL = {
     "read_file": read_file, "write_file": write_file, "edit_file": edit_file,
-    "run_bash": run_bash, "list_dir": list_dir,
+    "apply_patch": apply_patch, "run_bash": run_bash, "list_dir": list_dir,
 }
 
 # ── 2. Verktøy-skjema modellen får se (OpenAI/Ollama function-format) ───
@@ -126,6 +215,17 @@ TOOLS = [
             "old": {"type": "string", "description": "eksakt tekst som skal erstattes (må være unik)"},
             "new": {"type": "string", "description": "ny tekst"}},
             "required": ["path", "old", "new"]}}},
+    {"type": "function", "function": {
+        "name": "apply_patch",
+        "description": ("Bruk en unified diff (git-stil, med @@-hunks) på en fil. "
+                        "Matcher på innhold, så små feil i linjenumre tolereres. "
+                        "Alt-eller-ingenting."),
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "patch": {"type": "string", "description": (
+                "unified diff med '@@ ... @@'-hunks; linjer prefikset ' ' "
+                "(kontekst), '-' (fjern), '+' (legg til)")}},
+            "required": ["path", "patch"]}}},
     {"type": "function", "function": {
         "name": "run_bash", "description": "Kjør en shell-kommando og få utdata",
         "parameters": {"type": "object", "properties": {
