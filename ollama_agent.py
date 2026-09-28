@@ -14,6 +14,7 @@ Krav: `ollama serve` kjører på :11434 og modellen har "tools"-kapabilitet.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.request
@@ -30,6 +31,8 @@ SYSTEM = (
     "apply_patch (unified diff), list_dir og run_bash. Les alltid en fil før "
     "du redigerer den. Bruk edit_file for én liten endring, apply_patch for "
     "flere/større endringer i samme fil, og write_file for nye/hele filer. "
+    "Bruk KUN verktøy når oppgaven faktisk krever det — hils tilbake og svar "
+    "enkle spørsmål direkte, uten verktøy og uten å finne på filstier. "
     "Svar kort på norsk når oppgaven er løst."
 )
 
@@ -250,6 +253,83 @@ def _chat(messages: list[dict]) -> dict:
         return json.load(resp)["message"]
 
 
+# ── 2b. Bergingslogikk for modeller som skriver verktøykall som TEKST ───
+# Små/lokale modeller bruker ofte ikke `tool_calls`-feltet, men skriver
+# f.eks.  {"name": "read_file", "arguments": {...}}  i innholdet. Vi prøver
+# å hente det ut og normalisere til samme form som ekte tool_calls.
+
+_KNOWN_TOOLS = set(TOOLS_IMPL)  # gyldige verktøynavn (TOOLS_IMPL er definert over)
+
+
+def _find_json_objects(text: str) -> list[str]:
+    """Trekk ut topp-nivå {...}-substrenger via brace-teller (tåler prosa rundt)."""
+    objs, depth, start, in_str, esc = [], 0, -1, False, False
+    for i, ch in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start != -1:
+                    objs.append(text[start:i + 1])
+    return objs
+
+
+def _normalize_toolcall(obj: dict) -> dict | None:
+    """Godta ulike former: name/tool/function, arguments/parameters/args."""
+    if not isinstance(obj, dict):
+        return None
+    name = obj.get("name") or obj.get("tool")
+    if not name and isinstance(obj.get("function"), dict):
+        name = obj["function"].get("name")
+    if name not in _KNOWN_TOOLS:
+        return None
+    args = obj.get("arguments")
+    if args is None:
+        args = obj.get("parameters")
+    if args is None:
+        args = obj.get("args")
+    if args is None and isinstance(obj.get("function"), dict):
+        args = obj["function"].get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            args = {}
+    if not isinstance(args, dict):
+        args = {}
+    return {"function": {"name": name, "arguments": args}}
+
+
+def _salvage_toolcalls(content: str) -> list[dict]:
+    """Finn verktøykall gjemt i tekst-innhold. Returnerer [] hvis ingen."""
+    if not content or "{" not in content:
+        return []
+    text = re.sub(r"```[a-zA-Z]*", "", content).replace("```", "")  # fjern fences
+    calls = []
+    for chunk in _find_json_objects(text):
+        try:
+            obj = json.loads(chunk)
+        except json.JSONDecodeError:
+            continue
+        norm = _normalize_toolcall(obj)
+        if norm:
+            calls.append(norm)
+    return calls
+
+
 # ── 3. Agent-løkka (kjernen — identisk mønster som Agent SDK-en driver) ──
 
 def agent(user_input: str, max_steps: int = 12) -> str:
@@ -261,6 +341,8 @@ def agent(user_input: str, max_steps: int = 12) -> str:
         messages.append(msg)
 
         tool_calls = msg.get("tool_calls") or []
+        if not tool_calls:  # modellen brukte kanskje ikke tool_calls-feltet
+            tool_calls = _salvage_toolcalls(msg.get("content", ""))
         if not tool_calls:
             return msg.get("content", "")
 
