@@ -2,9 +2,21 @@
 
 Kjør:  python secure_agent.py
 
-Agenten har full Bash-tilgang, men HVER Bash-kommando går først gjennom
-`bash_guard` fra security.py. Trygge kommandoer kjøres; destruktive blokkeres
-før de treffer skallet.
+Agenten har full Bash-tilgang, men HVER Bash-kommando går først gjennom en
+PreToolUse-hook fra security.py.
+
+VIKTIG om sikkerhetsmodellen (to reviews flagget dette, med rette):
+  • Denne demoen bruker `bash_guard` (DENYLIST) — en fartsdump, ikke en mur.
+    En denylist kan trivielt omgås (find / -delete, python -c ..., base64|bash).
+  • For reell kontroll, bruk `strict_bash_guard` (ALLOWLIST, default-deny) —
+    bytt import og HookMatcher nedenfor — OG kjør helst hele agenten i en
+    sandbox (rootless container, read-only host-mount, ingen RFC1918-nett).
+  • `permission_mode="acceptEdits"` auto-godtar filendringer. Vil du ha
+    menneskelig godkjenning på ALT: sett "default" og fjern allowed_tools.
+
+Bytt til streng modus:
+    from security import strict_bash_guard
+    hooks={"PreToolUse": [HookMatcher(matcher="Bash", hooks=[strict_bash_guard])]}
 """
 
 import asyncio

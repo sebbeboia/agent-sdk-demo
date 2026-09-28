@@ -59,6 +59,20 @@ ClaudeAgentOptions(
 `default` (spør), `acceptEdits` (godta filendringer), `plan` (utforsk uten å endre),
 `bypassPermissions` (hopp over alt), `auto` (modellen klassifiserer selv).
 
+## Sikkerhet (les før du gir agenten Bash)
+
+`secure_agent.py` viser en **hook** (`PreToolUse`) som sjekker hver Bash-kommando.
+Men vær ærlig om lagene:
+
+| Lag | Fil | Styrke |
+|-----|-----|--------|
+| Denylist (`bash_guard`) | `security.py` | **Fartsdump.** Trivielt å omgå (`find / -delete`, `python -c ...`, `base64\|bash`). Kun ekstra lag. |
+| Allowlist (`strict_bash_guard`) | `security.py` | **Default-deny.** Kun godkjente programmer, ingen shell-metategn. Mye tryggere, men strengere. |
+| Sandbox | (container/VM) | **Den eneste ekte grensen.** Rootless container, read-only host-mount, ingen RFC1918-nett. |
+
+Kjør `python security.py` for å se testene som beviser forskjellen. Bruk
+`strict_bash_guard` + sandbox hvis agenten skal kjøre uovervåket.
+
 ## Neste steg
 
 - Hooks (kjør egen kode før/etter verktøykall)
