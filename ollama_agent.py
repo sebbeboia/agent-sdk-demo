@@ -20,10 +20,10 @@ import sys
 import urllib.request
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
-# Tips: 1.5b-modeller er upålitelige på STRUKTURERT tool-calling (emitterer ofte
-# verktøykallet som tekst i stedet for tool_calls-feltet). Bruk 3b+ for verktøy:
-#   OLLAMA_MODEL=qwc-3b-8k python ollama_agent.py "..."
-MODEL = os.environ.get("OLLAMA_MODEL", "qwc-3b-8k")  # abliterated qwen-coder
+# Default: 7b abliterated qwen-coder (bygget med Modelfile.qwc-7b-8k, 8k kontekst).
+# Mer pålitelig på tool-calling enn 1.5b/3b. Overstyr med miljøvariabel:
+#   OLLAMA_MODEL=qwc-3b-8k python ollama_agent.py "..."   # lettere, mindre RAM
+MODEL = os.environ.get("OLLAMA_MODEL", "qwc-7b-8k")  # abliterated qwen-coder 7b
 
 SYSTEM = (
     "Du er en autonom kode-agent på en Linux-maskin. Verktøy: read_file, "

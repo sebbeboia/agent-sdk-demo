@@ -1,0 +1,4 @@
+# Bygg:  ollama create qwc-7b-8k -f Modelfile.qwc-7b-8k
+# 7b abliterated qwen-coder med 8k kontekst (mindre KV-cache = mindre RAM).
+FROM huihui_ai/qwen2.5-coder-abliterate:7b-instruct-q4_K_M
+PARAMETER num_ctx 8192
