@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+users.txt
+unrestricted_agent.py
