@@ -81,3 +81,12 @@ Kjør `python security.py` for å se testene som beviser forskjellen. Bruk
 - Ekte eksterne MCP-servere (database, nettleser, API-er)
 
 Docs: https://code.claude.com/docs/en/agent-sdk
+
+## Tester
+
+```sh
+pip install pytest
+pytest -q tests
+```
+
+Verktøyfeil og Ollama-timeouts sendes tilbake som tekst, de krasjer ikke sesjonen.

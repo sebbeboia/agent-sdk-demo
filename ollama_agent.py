@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
@@ -38,6 +39,31 @@ SYSTEM = (
 
 # ── 1. Verktøy-implementasjoner (kjører i denne prosessen) ──────────────
 
+def _atomic_write(p: str, text: str) -> None:
+    """Skriv via temp-fil + fsync + os.replace: et krasj midt i skrivingen
+    etterlater aldri en halv fil."""
+    import tempfile
+    d = os.path.dirname(os.path.abspath(p))
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".agent-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            mode = os.stat(p).st_mode & 0o777
+        except FileNotFoundError:
+            mode = 0o644
+        os.chmod(tmp, mode)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def read_file(path: str) -> str:
     try:
         with open(os.path.expanduser(path), encoding="utf-8", errors="replace") as f:
@@ -53,8 +79,7 @@ def write_file(path: str, content: str) -> str:
         parent = os.path.dirname(p)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(content)
+        _atomic_write(p, content)
         return f"OK: skrev {len(content)} tegn til {path}"
     except OSError as e:
         return f"FEIL: {e}"
@@ -80,8 +105,7 @@ def edit_file(path: str, old: str, new: str) -> str:
         return f"FEIL: teksten finnes {count} ganger i {path} — gjør `old` unik"
 
     try:
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(text.replace(old, new, 1))
+        _atomic_write(p, text.replace(old, new, 1))
     except OSError as e:
         return f"FEIL: {e}"
     return f"OK: erstattet 1 forekomst i {path}"
@@ -168,8 +192,7 @@ def apply_patch(path: str, patch: str) -> str:
         applied += 1
 
     try:
-        with open(p, "w", encoding="utf-8") as f:
-            f.writelines(lines)
+        _atomic_write(p, "".join(lines))
     except OSError as e:
         return f"FEIL: {e}"
     return f"OK: brukte {applied} hunk(er) på {path}"
@@ -332,12 +355,41 @@ def _salvage_toolcalls(content: str) -> list[dict]:
 
 # ── 3. Agent-løkka (kjernen — identisk mønster som Agent SDK-en driver) ──
 
+def _run_tool(call: dict) -> str:
+    """Kjør ett verktøykall. Feil går tilbake til modellen som tekst i stedet for å krasje."""
+    try:
+        fn = call["function"]
+        name = fn["name"]
+        args = fn.get("arguments", {})
+        if isinstance(args, str):        # noen versjoner sender JSON-streng
+            args = json.loads(args or "{}")
+        if not isinstance(args, dict):
+            return f"FEIL: argumenter til {name} må være et objekt"
+    except (KeyError, TypeError, ValueError) as e:
+        return f"FEIL: ugyldig verktøykall ({e})"
+    print(f"  \033[36m[verktøy] {name}({args})\033[0m")
+    impl = TOOLS_IMPL.get(name)
+    if impl is None:
+        return f"FEIL: ukjent verktøy {name!r}"
+    try:
+        return str(impl(**args))
+    except TypeError as e:           # feil argumentnavn fra modellen
+        return f"FEIL: ugyldige argumenter til {name}: {e}"
+    except Exception as e:           # verktøyet skal aldri ta ned sesjonen
+        return f"FEIL: {name} feilet: {e}"
+
+
 def agent(user_input: str, max_steps: int = 12) -> str:
     messages = [{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": user_input}]
 
     for _ in range(max_steps):
-        msg = _chat(messages)
+        try:
+            msg = _chat(messages)
+        except urllib.error.URLError as e:
+            return f"FEIL: får ikke kontakt med Ollama på {OLLAMA_URL} ({e.reason}). Kjører den?"
+        except (OSError, ValueError) as e:   # timeout eller ugyldig JSON
+            return f"FEIL: Ollama-kallet feilet ({e})"
         messages.append(msg)
 
         tool_calls = msg.get("tool_calls") or []
@@ -347,16 +399,9 @@ def agent(user_input: str, max_steps: int = 12) -> str:
             return msg.get("content", "")
 
         for call in tool_calls:
-            fn = call["function"]
-            name = fn["name"]
-            args = fn.get("arguments", {})
-            if isinstance(args, str):        # noen versjoner sender JSON-streng
-                args = json.loads(args or "{}")
-            print(f"  \033[36m[verktøy] {name}({args})\033[0m")
-
-            impl = TOOLS_IMPL.get(name)
-            output = impl(**args) if impl else f"FEIL: ukjent verktøy {name!r}"
-            messages.append({"role": "tool", "tool_name": name, "content": str(output)})
+            output = _run_tool(call)
+            name = call.get("function", {}).get("name", "?")
+            messages.append({"role": "tool", "tool_name": name, "content": output})
 
     return "(nådde maks antall steg uten å bli ferdig)"
 
